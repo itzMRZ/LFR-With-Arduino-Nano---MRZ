@@ -1,5 +1,11 @@
 # Arduino Nano Line Following Robot (LFR) - Complete System
 
+## 📚 Documentation Navigation
+
+- **[📖 README.md](README.md)** - System overview and capabilities (you are here)
+- **[🔧 functions.md](functions.md)** - Complete function reference and API documentation
+- **[⚙️ setup.md](setup.md)** - Hardware setup, calibration, and troubleshooting guide
+
 ## Overview
 This is a sophisticated line-following robot system designed specifically for Arduino Nano with TCRT5000 sensor array. The code provides intelligent navigation, intersection handling, and robust recovery mechanisms for competitive line-following applications.
 
@@ -119,10 +125,16 @@ Status LED: Pin 13
 
 ## 📝 Quick Start
 
-1. **Hardware Setup**: Connect sensors and motors as per pin configuration
-2. **Calibration**: Place robot on track, power on for automatic calibration
-3. **Track Testing**: Robot will follow line immediately after calibration
-4. **Fine-tuning**: Adjust speed and PID parameters if needed
+**For first-time users:**
+1. **Start with [setup.md](setup.md)** - Complete hardware assembly and wiring guide
+2. **Upload the code** - Use nano_compact.ino with Arduino IDE
+3. **Follow calibration** - Automatic 6-second process on startup
+4. **Test and tune** - Use troubleshooting section in setup.md
+
+**For developers:**
+- **[functions.md](functions.md)** - Detailed API reference for customization
+- **Code modification** - All functions documented with parameters and behavior
+- **Advanced tuning** - PID parameters and state machine customization
 
 ## 🔍 Troubleshooting
 
@@ -153,3 +165,15 @@ The code is highly modular and allows for:
 - **EEPROM**: Not used (future expansion possible)
 
 This system represents a competition-ready line-following robot with professional-grade features and reliability. The combination of intelligent algorithms, robust hardware integration, and comprehensive safety measures makes it suitable for both educational and competitive applications.
+
+---
+
+## 📋 Complete Documentation Index
+
+| Document | Purpose | Content |
+|----------|---------|---------|
+| **[README.md](README.md)** | Overview & Features | System capabilities, specifications, and quick reference |
+| **[functions.md](functions.md)** | Developer Reference | Complete function documentation and API reference |
+| **[setup.md](setup.md)** | Setup & Calibration | Hardware assembly, wiring, calibration, and troubleshooting |
+
+**Need help?** Start with [setup.md](setup.md) for complete step-by-step instructions!
