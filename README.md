@@ -77,7 +77,7 @@ The robot operates using 11 distinct states:
 ### **Required Components**
 - Arduino Nano (ATmega328P)
 - 6x TCRT5000 IR Sensors (A0-A5)
-- L298N Motor Driver
+- TB6612FNG Motor Driver (upgraded for better efficiency)
 - 2x DC Geared Motors
 - Power Supply (7.4V recommended)
 - Chassis and wheels
@@ -85,7 +85,10 @@ The robot operates using 11 distinct states:
 ### **Pin Configuration**
 ```
 Sensors: A0, A1, A2, A3, A4, A5 (left to right)
-Motors: Pins 5, 6 (left), 9, 10 (right)
+TB6612FNG Motor Driver:
+  Left Motor: Pin 5 (PWM), Pin 6 (Dir1), Pin 7 (Dir2)
+  Right Motor: Pin 9 (PWM), Pin 10 (Dir1), Pin 11 (Dir2)
+  Standby: Pin 8 (Enable/Disable)
 Status LED: Pin 13
 ```
 

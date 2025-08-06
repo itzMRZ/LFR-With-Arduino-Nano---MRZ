@@ -19,7 +19,7 @@
 **Essential Components:**
 - Arduino Nano (ATmega328P)
 - 6x TCRT5000 IR Reflective Sensors
-- L298N Motor Driver Module
+- TB6612FNG Motor Driver Module (upgraded from L298N)
 - 2x DC Geared Motors (6V recommended)
 - 2x Wheels (65-70mm diameter recommended)
 - Chassis (acrylic/plastic recommended)
@@ -61,21 +61,22 @@ Sensor 3         → A3
 Sensor 4         → A4
 Right Sensor (5) → A5
 
-MOTOR DRIVER (L298N):
-Left Motor PWM   → Pin 5
-Left Motor Dir   → Pin 6
-Right Motor PWM  → Pin 9
-Right Motor Dir  → Pin 10
+MOTOR DRIVER (TB6612FNG):
+Left Motor PWM   → Pin 5  (PWMA)
+Left Motor Dir1  → Pin 6  (AIN1)
+Left Motor Dir2  → Pin 7  (AIN2)
+Right Motor PWM  → Pin 9  (PWMB)
+Right Motor Dir1 → Pin 10 (BIN1)
+Right Motor Dir2 → Pin 11 (BIN2)
+Motor Standby    → Pin 8  (STBY)
 
 STATUS:
 Built-in LED     → Pin 13 (automatic)
 
 POWER:
-Arduino VIN      → 7.4V (through motor driver 5V out)
+Arduino VIN      → 7.4V (through TB6612FNG VM)
 Arduino GND      → Common ground
-```
-
-### TCRT5000 Wiring (Per Sensor)
+```### TCRT5000 Wiring (Per Sensor)
 
 ```
 TCRT5000    →   Arduino
@@ -85,30 +86,39 @@ AO (Analog) →   A0-A5 (respective pins)
 DO (Digital)→   Not connected
 ```
 
-### L298N Motor Driver Wiring
+### TB6612FNG Motor Driver Wiring
+
+**Advantages of TB6612FNG over L298N:**
+- Higher efficiency (up to 95% vs 70%)
+- Lower heat generation
+- Better speed control
+- Standby mode for power saving
+- Smaller form factor
 
 ```
-L298N       →   Connection
-VCC         →   7.4V Battery (+)
-GND         →   Common Ground
-5V OUT      →   Arduino VIN
-ENA         →   5V (or PWM pin if speed control needed)
-IN1         →   Arduino Pin 5
-IN2         →   Arduino Pin 6
-OUT1        →   Left Motor (+)
-OUT2        →   Left Motor (-)
-
-ENB         →   5V (or PWM pin if speed control needed)
-IN3         →   Arduino Pin 9
-IN4         →   Arduino Pin 10
-OUT3        →   Right Motor (+)
-OUT4        →   Right Motor (-)
+TB6612FNG    →   Connection
+VM           →   7.4V Battery (+)
+VCC          →   5V (Arduino 5V)
+GND          →   Common Ground
+AO1          →   Left Motor (+)
+AO2          →   Left Motor (-)
+BO1          →   Right Motor (+)
+BO2          →   Right Motor (-)
+PWMA         →   Arduino Pin 5
+AIN1         →   Arduino Pin 6
+AIN2         →   Arduino Pin 7
+STBY         →   Arduino Pin 8
+PWMB         →   Arduino Pin 9
+BIN1         →   Arduino Pin 10
+BIN2         →   Arduino Pin 11
 ```
 
 **Important Wiring Notes:**
-- Double-check motor direction during initial testing
+- **Motor Direction Testing**: TB6612FNG requires different direction control than L298N
 - Use thick wires (18-22 AWG) for motor connections
 - Keep sensor wires away from motor wires to reduce noise
+- **STBY Pin**: Must be HIGH for motors to operate (Pin 8 controls this)
+- **Power Supply**: VM pin handles motor power, VCC pin needs 5V for logic
 - Add bypass capacitors near motors if experiencing noise
 
 ## 💻 Software Installation

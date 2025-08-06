@@ -1,11 +1,18 @@
-// TCRT5000 LFR - Complete Version for Arduino Nano
+// TCRT5000 LFR - Complete Version for Arduino Nano with TB6612FNG Motor Driver
 int sensorPins[] = {A0, A1, A2, A3, A4, A5};
 int sensorValues[6];
 int sensorMin[6] = {1023, 1023, 1023, 1023, 1023, 1023};
 int sensorMax[6] = {0, 0, 0, 0, 0, 0};
 bool isCalibrated = false;
 
-const int leftMotor1 = 5, leftMotor2 = 6, rightMotor1 = 9, rightMotor2 = 10;
+// TB6612FNG Motor Driver Pins
+const int leftMotorPWM = 5;    // PWMA - Left motor speed control
+const int leftMotorDir1 = 6;   // AIN1 - Left motor direction 1
+const int leftMotorDir2 = 7;   // AIN2 - Left motor direction 2
+const int rightMotorPWM = 9;   // PWMB - Right motor speed control
+const int rightMotorDir1 = 10; // BIN1 - Right motor direction 1
+const int rightMotorDir2 = 11; // BIN2 - Right motor direction 2
+const int motorStandby = 8;    // STBY - Standby pin (HIGH = enabled)
 
 float Kp = 30.0, Ki = 0.0, Kd = 15.0;
 float error = 0, lastError = 0, integral = 0, derivative = 0, PID_value = 0;
@@ -42,8 +49,19 @@ int intersectionThreshold = 4;
 void setup() {
   Serial.begin(9600);
   for (int i = 0; i < 6; i++) pinMode(sensorPins[i], INPUT);
-  pinMode(leftMotor1, OUTPUT); pinMode(leftMotor2, OUTPUT);
-  pinMode(rightMotor1, OUTPUT); pinMode(rightMotor2, OUTPUT);
+
+  // TB6612FNG Motor Driver Pin Setup
+  pinMode(leftMotorPWM, OUTPUT);
+  pinMode(leftMotorDir1, OUTPUT);
+  pinMode(leftMotorDir2, OUTPUT);
+  pinMode(rightMotorPWM, OUTPUT);
+  pinMode(rightMotorDir1, OUTPUT);
+  pinMode(rightMotorDir2, OUTPUT);
+  pinMode(motorStandby, OUTPUT);
+
+  // Enable motor driver
+  digitalWrite(motorStandby, HIGH);
+
   pinMode(13, OUTPUT);
 
   calibrateSensors();
@@ -62,14 +80,18 @@ void calibrateSensors() {
     delay(100);
   }
 
+  // TB6612FNG calibration with improved motor control
   for (int i = 0; i < 600; i++) {
     if (i < 200) {
+      // Oscillation phase - left/right turns
       if (i % 100 < 50) moveMotors(80, -80);
       else moveMotors(-80, 80);
     } else if (i < 400) {
+      // Forward/backward phase
       if (i % 100 < 50) moveMotors(100, 100);
       else moveMotors(-100, -100);
     } else {
+      // Fine oscillation phase
       if (i % 60 < 30) moveMotors(60, -60);
       else moveMotors(-60, 60);
     }
@@ -580,7 +602,13 @@ void executeRecovery() {
 }
 
 void executeTrackEnd() {
-  setMotorSpeeds(0, 0);
+  // Use emergency stop for immediate and secure stopping
+  static bool stopExecuted = false;
+  if (!stopExecuted) {
+    emergencyStop();
+    stopExecuted = true;
+  }
+
   static unsigned long lastBlinkTime = 0;
   if (millis() - lastBlinkTime > 500) {
     digitalWrite(13, !digitalRead(13));
@@ -593,31 +621,54 @@ void setMotorSpeeds(int leftSpeed, int rightSpeed) {
   leftSpeed = constrain(leftSpeed, -255, 255);
   rightSpeed = constrain(rightSpeed, -255, 255);
 
-  // Left Motor Control with safety checks
+  // TB6612FNG Left Motor Control
   if (leftSpeed > 0) {
-    analogWrite(leftMotor1, leftSpeed);
-    analogWrite(leftMotor2, 0);
+    // Forward direction
+    digitalWrite(leftMotorDir1, HIGH);
+    digitalWrite(leftMotorDir2, LOW);
+    analogWrite(leftMotorPWM, leftSpeed);
   } else if (leftSpeed < 0) {
-    analogWrite(leftMotor1, 0);
-    analogWrite(leftMotor2, abs(leftSpeed));
+    // Reverse direction
+    digitalWrite(leftMotorDir1, LOW);
+    digitalWrite(leftMotorDir2, HIGH);
+    analogWrite(leftMotorPWM, abs(leftSpeed));
   } else {
-    analogWrite(leftMotor1, 0);
-    analogWrite(leftMotor2, 0);
+    // Stop (brake)
+    digitalWrite(leftMotorDir1, HIGH);
+    digitalWrite(leftMotorDir2, HIGH);
+    analogWrite(leftMotorPWM, 255); // Full brake
   }
 
-  // Right Motor Control with safety checks
+  // TB6612FNG Right Motor Control
   if (rightSpeed > 0) {
-    analogWrite(rightMotor1, rightSpeed);
-    analogWrite(rightMotor2, 0);
+    // Forward direction
+    digitalWrite(rightMotorDir1, HIGH);
+    digitalWrite(rightMotorDir2, LOW);
+    analogWrite(rightMotorPWM, rightSpeed);
   } else if (rightSpeed < 0) {
-    analogWrite(rightMotor1, 0);
-    analogWrite(rightMotor2, abs(rightSpeed));
+    // Reverse direction
+    digitalWrite(rightMotorDir1, LOW);
+    digitalWrite(rightMotorDir2, HIGH);
+    analogWrite(rightMotorPWM, abs(rightSpeed));
   } else {
-    analogWrite(rightMotor1, 0);
-    analogWrite(rightMotor2, 0);
+    // Stop (brake)
+    digitalWrite(rightMotorDir1, HIGH);
+    digitalWrite(rightMotorDir2, HIGH);
+    analogWrite(rightMotorPWM, 255); // Full brake
   }
 }
 
 void moveMotors(int leftSpeed, int rightSpeed) {
   setMotorSpeeds(leftSpeed, rightSpeed);
+}
+
+// Emergency stop function for TB6612FNG
+void emergencyStop() {
+  // Put motor driver in standby mode for immediate stop
+  digitalWrite(motorStandby, LOW);
+  delay(10);
+  digitalWrite(motorStandby, HIGH);
+
+  // Apply brake to both motors
+  setMotorSpeeds(0, 0);
 }

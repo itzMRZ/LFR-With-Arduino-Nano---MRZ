@@ -207,20 +207,25 @@ This document provides a comprehensive reference for all functions in the Arduin
 ## 🔧 Motor Control Functions
 
 ### `setMotorSpeeds(int leftSpeed, int rightSpeed)`
-**Purpose**: Control motor speeds with safety constraints
+**Purpose**: Control motor speeds with TB6612FNG motor driver
 **Parameters**:
 - `leftSpeed`: PWM value (-255 to 255)
 - `rightSpeed`: PWM value (-255 to 255)
 **Behavior**:
 - Constrains input values to safe PWM range
-- Controls motor direction based on speed sign
-- Applies PWM to appropriate motor pins
-- Handles forward/reverse/stop conditions
+- Controls motor direction using DIR1/DIR2 pins
+- Applies PWM to PWMA/PWMB pins
+- Implements brake mode when speed = 0 (both DIR pins HIGH)
+
+**TB6612FNG Control Logic**:
+- **Forward**: DIR1=HIGH, DIR2=LOW, PWM=speed
+- **Reverse**: DIR1=LOW, DIR2=HIGH, PWM=speed
+- **Brake**: DIR1=HIGH, DIR2=HIGH, PWM=255
 
 **Safety Features**:
 - Input range validation
 - Safe motor direction control
-- Zero-speed standstill
+- Active braking for immediate stops
 
 ### `moveMotors(int leftSpeed, int rightSpeed)`
 **Purpose**: Wrapper function for motor control
@@ -231,7 +236,23 @@ This document provides a comprehensive reference for all functions in the Arduin
 - Simple pass-through to `setMotorSpeeds()`
 - Provides consistent API for motor control
 
-## 📊 Global Variables Reference
+### `emergencyStop()`
+**Purpose**: Emergency stop function for TB6612FNG
+**Parameters**: None
+**Behavior**:
+- Momentarily disables motor driver via STBY pin
+- Re-enables driver and applies full brake
+- Provides immediate stop capability
+- Used in track-end and safety scenarios## 📊 Global Variables Reference
+
+### Hardware Pin Assignments (TB6612FNG)
+- `leftMotorPWM`: Pin 5 (PWMA - Left motor speed)
+- `leftMotorDir1`: Pin 6 (AIN1 - Left motor direction 1)
+- `leftMotorDir2`: Pin 7 (AIN2 - Left motor direction 2)
+- `rightMotorPWM`: Pin 9 (PWMB - Right motor speed)
+- `rightMotorDir1`: Pin 10 (BIN1 - Right motor direction 1)
+- `rightMotorDir2`: Pin 11 (BIN2 - Right motor direction 2)
+- `motorStandby`: Pin 8 (STBY - Enable/disable motor driver)
 
 ### Sensor Arrays
 - `sensorPins[6]`: Pin assignments (A0-A5)
