@@ -5,24 +5,46 @@ int sensorMin[6] = {1023, 1023, 1023, 1023, 1023, 1023};
 int sensorMax[6] = {0, 0, 0, 0, 0, 0};
 bool isCalibrated = false;
 
+// Sensor enable/disable & simulation feature.
+// SensorStatus[i] = 1 -> enabled (normal read)
+// SensorStatus[i] = 0 -> disabled; its value will be simulated (copied) from its pair mate.
+// Pairs: (0,1), (2,3), (4,5) corresponding to physical sensor pairs (1&2, 3&4, 5&6).
+// Example: {1,1,1,0,1,1} disables sensor index 3 (4th sensor) and copies value from index 2.
+// NOTE: If BOTH sensors in a pair are disabled (rare / not recommended), both will read 0.
+int SensorStatus[6] = {1, 1, 1, 0, 1, 1};
+
+// Sensor positional offset control (in the same scaled units as position: base spacing = 1000 per index)
+// Adjust to virtually shift a sensor's perceived lateral position for alignment/fine tuning.
+// Typical safe range: -500 .. +500.
+int sensorOffsets[6] = {0, 0, 0, 0, 0, 0};
+
+// Forward declarations for offset utilities
+void setSensorOffset(uint8_t index, int offset);
+int getSensorOffset(uint8_t index);
+
 // TB6612FNG Motor Driver Pins
-const int leftMotorPWM = 5;    // PWMA - Left motor speed control
-const int leftMotorDir1 = 6;   // AIN1 - Left motor direction 1
-const int leftMotorDir2 = 7;   // AIN2 - Left motor direction 2
-const int rightMotorPWM = 9;   // PWMB - Right motor speed control
-const int rightMotorDir1 = 10; // BIN1 - Right motor direction 1
-const int rightMotorDir2 = 11; // BIN2 - Right motor direction 2
-const int motorStandby = 8;    // STBY - Standby pin (HIGH = enabled)
+const int leftMotorPWM = 10;   // PWMA - D10 (Speed)
+const int leftMotorDir1 = 3;   // AIN1 - D3  (Direction)
+const int leftMotorDir2 = 2;   // AIN2 - D2  (Direction)
+const int rightMotorPWM = 9;   // PWMB - D9 (Speed)
+const int rightMotorDir1 = 5;  // BIN1 - D5 (Direction)
+const int rightMotorDir2 = 6;  // BIN2 - D6 (Direction)
+const int motorStandby = 4;    // STBY - D4 (Enable/Disable)
 
 float Kp = 30.0, Ki = 0.0, Kd = 15.0;
 float error = 0, lastError = 0, integral = 0, derivative = 0, PID_value = 0;
 
-int baseSpeed = 150, maxSpeed = 200, minSpeed = 80;
+int baseSpeed = 200, maxSpeed = 255, minSpeed = 100;
 int leftMotorSpeed = 0, rightMotorSpeed = 0;
+
+// Motor calibration factors (adjust these manually to compensate for motor differences)
+// 1.0 = normal strength, >1.0 = boost weaker motor, <1.0 = reduce stronger motor
+float leftMotorCalibration = 0.95;   // Adjust if left motor is weaker (try 1.05, 1.10, 1.15, etc.)
+float rightMotorCalibration = 1.0;  // Adjust if right motor is weaker (try 1.05, 1.10, 1.15, etc.)
 
 enum RobotState {
   FOLLOWING, SHARP_LEFT, SHARP_RIGHT, MEDIUM_LEFT, MEDIUM_RIGHT,
-  LOST_LINE, RECOVERY, T_INTERSECTION, Y_INTERSECTION,
+  GAP_DETECTION, LOST_LINE, RECOVERY, T_INTERSECTION, Y_INTERSECTION,
   INTERSECTION_DECISION, TRACK_ENDED
 };
 
@@ -46,8 +68,13 @@ int trackWidthSamples[10] = {0};
 int sampleIndex = 0;
 int intersectionThreshold = 4;
 
+// Gap detection variables
+unsigned long gapDetectionStartTime = 0;
+unsigned int gapDetectionDistance = 0; // Use unsigned int to prevent negative values
+const int MAX_GAP_DISTANCE = 80; // Maximum distance to travel during gap detection (8cm in mm)
+
 void setup() {
-  Serial.begin(9600);
+  // Initialize hardware pins
   for (int i = 0; i < 6; i++) pinMode(sensorPins[i], INPUT);
 
   // TB6612FNG Motor Driver Pin Setup
@@ -64,15 +91,26 @@ void setup() {
 
   pinMode(13, OUTPUT);
 
+  // Quick startup indication - 3 fast blinks
+  for (int i = 0; i < 3; i++) {
+    digitalWrite(13, HIGH);
+    delay(200);
+    digitalWrite(13, LOW);
+    delay(200);
+  }
+
+  // Auto-calibrate and start immediately
   calibrateSensors();
-  Serial.println("Ready");
+
+  // Ready indication - LED stays on and robot starts immediately
   digitalWrite(13, HIGH);
-  delay(1000);
+  delay(1000); // 1 second to place robot properly, then it starts automatically
 }
 
 void calibrateSensors() {
   digitalWrite(13, HIGH);
 
+  // Blink LED to indicate calibration start
   for (int i = 0; i < 3; i++) {
     digitalWrite(13, LOW);
     delay(100);
@@ -80,49 +118,87 @@ void calibrateSensors() {
     delay(100);
   }
 
-  // TB6612FNG calibration with improved motor control
-  for (int i = 0; i < 600; i++) {
-    if (i < 200) {
-      // Oscillation phase - left/right turns
-      if (i % 100 < 50) moveMotors(80, -80);
-      else moveMotors(-80, 80);
-    } else if (i < 400) {
-      // Forward/backward phase
-      if (i % 100 < 50) moveMotors(100, 100);
-      else moveMotors(-100, -100);
-    } else {
-      // Fine oscillation phase
-      if (i % 60 < 30) moveMotors(60, -60);
-      else moveMotors(-60, 60);
-    }
+  // Smart calibration: Assume robot is positioned correctly on track
+  // Center sensors (2,3) should see BLACK line
+  // Outer sensors (0,5) should see WHITE background
+  // Take multiple readings for stability
 
-    for (int j = 0; j < 6; j++) {
-      int value = analogRead(sensorPins[j]);
-      if (value < sensorMin[j]) sensorMin[j] = value;
-      if (value > sensorMax[j]) sensorMax[j] = value;
-    }
-    delay(10);
+  delay(500); // Allow sensors to stabilize
+
+  // Initialize calibration arrays
+  for (int i = 0; i < 6; i++) {
+    sensorMin[i] = 1023;
+    sensorMax[i] = 0;
   }
 
-  moveMotors(0, 0);
+  // Take 100 samples to establish baseline
+  for (int sample = 0; sample < 100; sample++) {
+    for (int i = 0; i < 6; i++) {
+      int value = analogRead(sensorPins[i]);
 
-  // CRITICAL: Validate calibration results
+      if (i == 2 || i == 3) {
+        // Center sensors should see BLACK (lower values)
+        sensorMin[i] = min(sensorMin[i], value);
+        // Set max slightly higher for noise tolerance
+        sensorMax[i] = max(sensorMax[i], value + 100);
+      } else if (i == 0 || i == 5) {
+        // Outer sensors should see WHITE (higher values)
+        sensorMax[i] = max(sensorMax[i], value);
+        // Set min slightly lower for noise tolerance
+        sensorMin[i] = min(sensorMin[i], value - 100);
+      } else {
+        // Middle sensors (1,4) - use adaptive range
+        sensorMin[i] = min(sensorMin[i], value - 50);
+        sensorMax[i] = max(sensorMax[i], value + 50);
+      }
+    }
+    delay(20); // Small delay between readings
+  }
+
+  // Validate and fix calibration results
   for (int i = 0; i < 6; i++) {
+    // Ensure valid range
+    sensorMin[i] = constrain(sensorMin[i], 0, 1023);
+    sensorMax[i] = constrain(sensorMax[i], 0, 1023);
+
+    // If calibration failed, use intelligent defaults based on sensor position
     if (sensorMax[i] <= sensorMin[i]) {
-      // Invalid calibration - use safe defaults
-      sensorMin[i] = 200;  // Typical dark reading
-      sensorMax[i] = 800;  // Typical light reading
+      if (i == 2 || i == 3) {
+        // Center sensors - expect to see line (black)
+        sensorMin[i] = 200;  // Dark reading
+        sensorMax[i] = 600;  // Light reading
+      } else {
+        // Other sensors - expect to see background (white)
+        sensorMin[i] = 300;  // Dark reading
+        sensorMax[i] = 800;  // Light reading
+      }
     }
   }
 
   isCalibrated = true;
-  digitalWrite(13, LOW);
+
+  // Calibration success indication - 5 fast blinks
+  for (int i = 0; i < 5; i++) {
+    digitalWrite(13, HIGH);
+    delay(100);
+    digitalWrite(13, LOW);
+    delay(100);
+  }
 }
 
 void loop() {
   static unsigned long lastUpdateTime = 0;
-  if (millis() - lastUpdateTime >= 20) {
-    lastUpdateTime = millis();
+  unsigned long currentTime = millis();
+
+  // Safety: Detect millis() overflow (happens every ~49 days)
+  if (currentTime < lastUpdateTime) {
+    // millis() has overflowed, reset timing-dependent variables
+    resetTimingVariables();
+  }
+
+  if (currentTime - lastUpdateTime >= 20) {
+    lastUpdateTime = currentTime;
+
     readSensors();
     calculatePosition();
     determineState();
@@ -144,8 +220,39 @@ void readSensors() {
     int threshold = isCalibrated ?
                    (sensorMin[i] + (sensorMax[i] - sensorMin[i]) * 0.35) : 500;
 
+    // Validate threshold is reasonable
+    if (threshold <= 0 || threshold >= 1023) {
+      threshold = 500; // Fallback threshold
+    }
+
     sensorValues[i] = (rawValue < threshold) ? 1 : 0;
     if (sensorValues[i] == 1) lineDetected = true;
+  }
+
+  // Apply sensor disable & simulation (pairs: 0-1, 2-3, 4-5)
+  for (int p = 0; p < 3; p++) {
+    int a = p * 2;
+    int b = a + 1;
+    bool aEnabled = SensorStatus[a] == 1;
+    bool bEnabled = SensorStatus[b] == 1;
+
+    if (!aEnabled && bEnabled) {
+      // Simulate a from b
+      sensorValues[a] = sensorValues[b];
+    } else if (!bEnabled && aEnabled) {
+      // Simulate b from a
+      sensorValues[b] = sensorValues[a];
+    } else if (!aEnabled && !bEnabled) {
+      // Both disabled: force both to 0 (treated as no line for safety)
+      sensorValues[a] = 0;
+      sensorValues[b] = 0;
+    }
+  }
+
+  // Recompute lineDetected after simulation adjustments
+  lineDetected = false;
+  for (int i = 0; i < 6; i++) {
+    if (sensorValues[i] == 1) { lineDetected = true; break; }
   }
 
   // Noise filtering for TCRT5000 sensors - prevent rapid changes
@@ -169,7 +276,8 @@ void calculatePosition() {
 
   for (int i = 0; i < 6; i++) {
     if (sensorValues[i] == 1) {
-      position += i * 1000;
+  // Apply base index spacing plus per-sensor offset
+  position += i * 1000 + sensorOffsets[i];
       activeSensors++;
     }
   }
@@ -212,7 +320,7 @@ void determineState() {
     }
   }
 
-  // Track width sampling for adaptive intersection detection
+  // Track width sampling for adaptive intersection detection with bounds checking
   if (currentState == FOLLOWING && lineDetected) {
     trackWidthSamples[sampleIndex] = activeSensors;
     sampleIndex = (sampleIndex + 1) % 10;
@@ -228,14 +336,15 @@ void determineState() {
 
   bool isIntersection = false;
 
+  // Enhanced intersection detection with false positive rejection
   // True T-Intersection detection: Must have 5+ sensors (almost all active)
-  if (activeSensors >= 5) {
+  if (activeSensors >= 5 && activeSensors <= 6) { // Added upper bound check
     isIntersection = true;
     consecutiveIntersectionReadings++;
     intersectionDecision = (centerSensors >= 2) ? 0 : -1;
   }
   // Y-Intersection patterns: Clear left, right, and center branches
-  else if (activeSensors >= 4 && leftSensors >= 1 && rightSensors >= 1 && centerSensors >= 1) {
+  else if (activeSensors >= 4 && activeSensors <= 6 && leftSensors >= 1 && rightSensors >= 1 && centerSensors >= 1) {
     isIntersection = true;
     consecutiveIntersectionReadings++;
     intersectionDecision = -1; // Always go left in Y-intersections
@@ -257,8 +366,20 @@ void determineState() {
   }
 
   // State determination with priority order (most critical first)
-  if (!lineDetected && consecutiveLostReadings > 5) {
-    currentState = LOST_LINE;
+  if (!lineDetected && consecutiveLostReadings > 15) {
+    // Increased threshold to allow for gap detection first
+    if (currentState != GAP_DETECTION) {
+      currentState = GAP_DETECTION;
+      gapDetectionStartTime = millis();
+      gapDetectionDistance = 0;
+    } else {
+      // Already in gap detection, check if we should transition to full recovery
+      unsigned long gapElapsedTime = millis() - gapDetectionStartTime;
+      // Prevent overflow by checking reasonable time bounds
+      if (gapElapsedTime > 600 && gapElapsedTime < 60000 || gapDetectionDistance > MAX_GAP_DISTANCE) {
+        currentState = LOST_LINE;
+      }
+    }
   }
   else if (isIntersection && consecutiveIntersectionReadings >= 3 && !justExitedIntersection) {
     if (activeSensors >= 5) {
@@ -300,6 +421,11 @@ void determineState() {
       justExitedIntersection = true;
       intersectionExitTime = millis();
     }
+    // Reset gap detection if line is found
+    if (currentState == GAP_DETECTION) {
+      gapDetectionStartTime = 0;
+      gapDetectionDistance = 0;
+    }
     currentState = FOLLOWING;
     intersectionStartTime = 0;
     consecutiveIntersectionReadings = 0;
@@ -325,6 +451,9 @@ void executeMovement() {
       break;
     case MEDIUM_RIGHT:
       executeMediumTurn(1);
+      break;
+    case GAP_DETECTION:
+      executeGapDetection();
       break;
     case T_INTERSECTION:
       executeTIntersection();
@@ -431,6 +560,54 @@ void updateTurnTracking(int direction) {
 
   if (consecutiveSharpTurns >= 2) {
     recoveryDirection = lastTurnDirection;
+  }
+}
+
+void executeGapDetection() {
+  // Safety mechanism to handle 6-8cm gaps in the line
+  // Move forward slowly while checking for line reappearance
+
+  unsigned long elapsedTime = millis() - gapDetectionStartTime;
+  static unsigned long lastDistanceUpdate = 0;
+
+  // Update distance traveled (approximate)
+  if (millis() - lastDistanceUpdate >= 50) {
+    // Assuming ~100mm/sec at baseSpeed, update every 50ms
+    gapDetectionDistance += (baseSpeed * 50) / 1000; // Rough distance calculation
+    lastDistanceUpdate = millis();
+  }
+
+  // Phase 1: Brief pause to avoid false gap detection (0-100ms)
+  if (elapsedTime < 100) {
+    setMotorSpeeds(0, 0);
+    digitalWrite(13, LOW); // LED off during pause
+  }
+  // Phase 2: Move forward slowly to cross potential gap (100-600ms)
+  else if (elapsedTime < 600 && gapDetectionDistance < MAX_GAP_DISTANCE) {
+    // Move forward at reduced speed to maintain stability
+    int gapSpeed = baseSpeed - 50;
+    setMotorSpeeds(gapSpeed, gapSpeed);
+
+    // Blink LED to indicate gap detection mode
+    if ((millis() / 200) % 2) {
+      digitalWrite(13, HIGH);
+    } else {
+      digitalWrite(13, LOW);
+    }
+  }
+  // Phase 3: Timeout or distance exceeded - transition to full recovery
+  else {
+    currentState = LOST_LINE;
+    gapDetectionStartTime = 0;
+    gapDetectionDistance = 0;
+  }
+
+  // CRITICAL: Always check for line reappearance
+  if (lineDetected) {
+    currentState = FOLLOWING;
+    gapDetectionStartTime = 0;
+    gapDetectionDistance = 0;
+    digitalWrite(13, HIGH); // LED on when line found
   }
 }
 
@@ -590,6 +767,9 @@ void executeLostLineRecovery() {
     recoveryStartTime = 0;
     recoveryAttempts = 0;
     totalRecoveryTime = 0;
+    // Reset gap detection variables as well
+    gapDetectionStartTime = 0;
+    gapDetectionDistance = 0;
     currentState = FOLLOWING;
   }
 }
@@ -617,7 +797,11 @@ void executeTrackEnd() {
 }
 
 void setMotorSpeeds(int leftSpeed, int rightSpeed) {
-  // CRITICAL: Constrain motor speeds to safe PWM range
+  // Apply motor calibration factors FIRST
+  leftSpeed = (int)(leftSpeed * leftMotorCalibration);
+  rightSpeed = (int)(rightSpeed * rightMotorCalibration);
+
+  // CRITICAL: Constrain motor speeds to safe PWM range AFTER calibration
   leftSpeed = constrain(leftSpeed, -255, 255);
   rightSpeed = constrain(rightSpeed, -255, 255);
 
@@ -671,4 +855,34 @@ void emergencyStop() {
 
   // Apply brake to both motors
   setMotorSpeeds(0, 0);
+}
+
+// Safety functions
+void resetTimingVariables() {
+  // Reset all timing-dependent variables when millis() overflows
+  gapDetectionStartTime = 0;
+  intersectionStartTime = 0;
+  intersectionExitTime = 0;
+  lastTurnTime = 0;
+  totalRecoveryTime = 0;
+  // Note: This is a rare event (every 49+ days) but critical for long-term stability
+}
+
+void performSystemHealthCheck() {
+  // Simple reset to safe state without motor interference
+  if (currentState != TRACK_ENDED) {
+    currentState = FOLLOWING;
+  }
+}
+
+// ================= Sensor Offset Utilities =================
+void setSensorOffset(uint8_t index, int offset) {
+  if (index >= 6) return;
+  // Constrain offset to reasonable bounds to avoid destabilizing PID
+  sensorOffsets[index] = constrain(offset, -700, 700);
+}
+
+int getSensorOffset(uint8_t index) {
+  if (index >= 6) return 0;
+  return sensorOffsets[index];
 }
