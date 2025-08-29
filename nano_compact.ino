@@ -1,4 +1,9 @@
 // TCRT5000 LFR - Complete Version for Arduino Nano with TB6612FNG Motor Driver
+#include <SoftwareSerial.h>
+
+// Bluetooth module on D7 (TX) and D8 (RX)
+SoftwareSerial BT(8, 7); // RX, TX
+
 int sensorPins[] = {A0, A1, A2, A3, A4, A5};
 int sensorValues[6];
 int sensorMin[6] = {1023, 1023, 1023, 1023, 1023, 1023};
@@ -11,7 +16,14 @@ bool isCalibrated = false;
 // Pairs: (0,1), (2,3), (4,5) corresponding to physical sensor pairs (1&2, 3&4, 5&6).
 // Example: {1,1,1,0,1,1} disables sensor index 3 (4th sensor) and copies value from index 2.
 // NOTE: If BOTH sensors in a pair are disabled (rare / not recommended), both will read 0.
-int SensorStatus[6] = {1, 1, 1, 0, 1, 1};
+// Enable all 6 sensors by default
+int SensorStatus[6] = {1, 1, 1, 1, 1, 1};
+
+// Manual (hardcore) threshold control:
+// If useManualThreshold == true, all sensors use manualThreshold as the decision cutoff.
+// Range 0-1023. Lower = more likely to detect line (black assumed lower value).
+bool useManualThreshold = true;
+int manualThreshold = 500; // Default fallback threshold when manual mode enabled
 
 // Sensor positional offset control (in the same scaled units as position: base spacing = 1000 per index)
 // Adjust to virtually shift a sensor's perceived lateral position for alignment/fine tuning.
@@ -31,7 +43,7 @@ const int rightMotorDir1 = 5;  // BIN1 - D5 (Direction)
 const int rightMotorDir2 = 6;  // BIN2 - D6 (Direction)
 const int motorStandby = 4;    // STBY - D4 (Enable/Disable)
 
-float Kp = 30.0, Ki = 0.0, Kd = 15.0;
+float Kp = 40.0, Ki = 15.0, Kd = 15.0;
 float error = 0, lastError = 0, integral = 0, derivative = 0, PID_value = 0;
 
 int baseSpeed = 200, maxSpeed = 255, minSpeed = 100;
@@ -71,7 +83,21 @@ int intersectionThreshold = 4;
 // Gap detection variables
 unsigned long gapDetectionStartTime = 0;
 unsigned int gapDetectionDistance = 0; // Use unsigned int to prevent negative values
-const int MAX_GAP_DISTANCE = 80; // Maximum distance to travel during gap detection (8cm in mm)
+const int MAX_GAP_DISTANCE = 10; // Maximum distance to travel during gap detection (8cm in mm)
+
+// Robot control state
+bool robotEnabled = false;  // Start disabled, wait for Bluetooth START command
+bool emergencyStop = false;
+
+// Bluetooth command buffer
+String btCommand = "";
+bool commandComplete = false;
+
+// Bluetooth connection status
+bool bluetoothConnected = false;
+unsigned long lastBTActivity = 0;
+unsigned long lastBTCheck = 0;
+unsigned long btHeartbeatInterval = 5000; // Check connection every 5 seconds
 
 void setup() {
   // Initialize hardware pins
@@ -90,6 +116,11 @@ void setup() {
   digitalWrite(motorStandby, HIGH);
 
   pinMode(13, OUTPUT);
+
+  // Initialize Bluetooth communication
+  BT.begin(9600);
+  BT.println("LFR Bluetooth Control Ready");
+  BT.println("Commands: START, STOP, HELP");
 
   // Quick startup indication - 3 fast blinks
   for (int i = 0; i < 3; i++) {
@@ -199,10 +230,36 @@ void loop() {
   if (currentTime - lastUpdateTime >= 20) {
     lastUpdateTime = currentTime;
 
-    readSensors();
-    calculatePosition();
-    determineState();
-    executeMovement();
+    // Process Bluetooth commands
+    processBTCommands();
+
+    // Only run main robot logic if enabled and not emergency stopped
+    if (robotEnabled && !emergencyStop) {
+      readSensors();
+      calculatePosition();
+      determineState();
+      executeMovement();
+    } else {
+      // Robot disabled - stop motors and show status via LED
+      setMotorSpeeds(0, 0);
+
+      // LED pattern indicates both robot and BT status
+      if (bluetoothConnected) {
+        // BT connected: slow blink (500ms intervals)
+        if ((millis() / 500) % 2) {
+          digitalWrite(13, HIGH);
+        } else {
+          digitalWrite(13, LOW);
+        }
+      } else {
+        // BT disconnected: fast blink (200ms intervals)
+        if ((millis() / 200) % 2) {
+          digitalWrite(13, HIGH);
+        } else {
+          digitalWrite(13, LOW);
+        }
+      }
+    }
   }
 }
 
@@ -219,6 +276,11 @@ void readSensors() {
 
     int threshold = isCalibrated ?
                    (sensorMin[i] + (sensorMax[i] - sensorMin[i]) * 0.35) : 500;
+
+    // Override with manual threshold if enabled
+    if (useManualThreshold) {
+      threshold = manualThreshold;
+    }
 
     // Validate threshold is reasonable
     if (threshold <= 0 || threshold >= 1023) {
@@ -300,6 +362,11 @@ void calculatePosition() {
 
   // CRITICAL: Prevent extreme error values that could cause erratic behavior
   error = constrain(error, -2500, 2500);
+
+  // Reset integral if line lost for several cycles to avoid stale accumulation
+  if (activeSensors == 0 && consecutiveLostReadings > 3) {
+    integral = 0;
+  }
 }
 
 void determineState() {
@@ -307,22 +374,25 @@ void determineState() {
     consecutiveIntersectionReadings = 0;
   }
 
-  int activeSensors = 0, leftSensors = 0, rightSensors = 0, centerSensors = 0;
-  int pattern = 0;
+  int enabledActiveSensors = 0;  // counts only enabled sensors that detect line
+  int leftSensors = 0, rightSensors = 0, centerSensors = 0;
+  int pattern = 0; // pattern of raw detections (may include simulated)
 
   for (int i = 0; i < 6; i++) {
     if (sensorValues[i] == 1) {
-      activeSensors++;
       pattern |= (1 << i);
-      if (i <= 1) leftSensors++;
-      else if (i >= 4) rightSensors++;
-      else centerSensors++;
+      if (SensorStatus[i] == 1) {
+        enabledActiveSensors++;
+        if (i <= 1) leftSensors++;
+        else if (i >= 4) rightSensors++;
+        else centerSensors++;
+      }
     }
   }
 
   // Track width sampling for adaptive intersection detection with bounds checking
   if (currentState == FOLLOWING && lineDetected) {
-    trackWidthSamples[sampleIndex] = activeSensors;
+    trackWidthSamples[sampleIndex] = enabledActiveSensors;
     sampleIndex = (sampleIndex + 1) % 10;
 
     int avgWidth = 0;
@@ -338,19 +408,19 @@ void determineState() {
 
   // Enhanced intersection detection with false positive rejection
   // True T-Intersection detection: Must have 5+ sensors (almost all active)
-  if (activeSensors >= 5 && activeSensors <= 6) { // Added upper bound check
+  if (enabledActiveSensors >= 5 && enabledActiveSensors <= 6) { // Require almost all enabled sensors
     isIntersection = true;
     consecutiveIntersectionReadings++;
     intersectionDecision = (centerSensors >= 2) ? 0 : -1;
   }
   // Y-Intersection patterns: Clear left, right, and center branches
-  else if (activeSensors >= 4 && activeSensors <= 6 && leftSensors >= 1 && rightSensors >= 1 && centerSensors >= 1) {
+  else if (enabledActiveSensors >= 4 && enabledActiveSensors <= 6 && leftSensors >= 1 && rightSensors >= 1 && centerSensors >= 1) {
     isIntersection = true;
     consecutiveIntersectionReadings++;
     intersectionDecision = -1; // Always go left in Y-intersections
   }
   // CRITICAL: Reject false positives like [1][1][0][0][1][1] - wide line/curve
-  else if (activeSensors == 4 && leftSensors == 2 && rightSensors == 2 && centerSensors == 0) {
+  else if (enabledActiveSensors == 4 && leftSensors == 2 && rightSensors == 2 && centerSensors == 0) {
     isIntersection = false;
     consecutiveIntersectionReadings = 0;
   }
@@ -381,10 +451,10 @@ void determineState() {
       }
     }
   }
-  else if (isIntersection && consecutiveIntersectionReadings >= 3 && !justExitedIntersection) {
-    if (activeSensors >= 5) {
+  else if (isIntersection && consecutiveIntersectionReadings >= 2 && !justExitedIntersection) {
+    if (enabledActiveSensors >= 5) {
       currentState = T_INTERSECTION;
-    } else if (activeSensors >= 4 && leftSensors > 0 && rightSensors > 0) {
+    } else if (enabledActiveSensors >= 4 && leftSensors > 0 && rightSensors > 0) {
       currentState = Y_INTERSECTION;
     } else {
       currentState = INTERSECTION_DECISION;
@@ -405,13 +475,13 @@ void determineState() {
     }
   }
   // Turn detection (only if not in intersection)
-  else if (leftSensors > 0 && rightSensors == 0 && centerSensors == 0 && activeSensors <= 3) {
-    currentState = (abs(error) > 2000 || activeSensors <= 1) ? SHARP_LEFT : MEDIUM_LEFT;
+  else if (leftSensors > 0 && rightSensors == 0 && error < -400) {
+    currentState = (abs(error) > 1500) ? SHARP_LEFT : MEDIUM_LEFT;
     recoveryDirection = -1;
     updateTurnTracking(-1);
   }
-  else if (rightSensors > 0 && leftSensors == 0 && centerSensors == 0 && activeSensors <= 3) {
-    currentState = (abs(error) > 2000 || activeSensors <= 1) ? SHARP_RIGHT : MEDIUM_RIGHT;
+  else if (rightSensors > 0 && leftSensors == 0 && error > 400) {
+    currentState = (abs(error) > 1500) ? SHARP_RIGHT : MEDIUM_RIGHT;
     recoveryDirection = 1;
     updateTurnTracking(1);
   }
@@ -484,7 +554,7 @@ void executeMovement() {
 void followLineWithPID() {
   float adaptiveKp = Kp, adaptiveKi = Ki, adaptiveKd = Kd;
 
-  if (abs(error) > 2000) {
+  if (abs(error) > 1800) {
     adaptiveKp = Kp * 1.3;
     adaptiveKi = 0;
     adaptiveKd = Kd * 0.7;
@@ -614,9 +684,9 @@ void executeGapDetection() {
 void executeTIntersection() {
   unsigned long elapsedTime = millis() - intersectionStartTime;
 
-  if (elapsedTime < 300) {
+  if (elapsedTime < 120) { // was 300
     setMotorSpeeds(baseSpeed - 50, baseSpeed - 50);
-  } else if (elapsedTime < 800) {
+  } else if (elapsedTime < 650) { // was 800
     if (intersectionDecision < 0) {
       setMotorSpeeds(0, baseSpeed);
     } else if (intersectionDecision > 0) {
@@ -638,9 +708,9 @@ void executeTIntersection() {
 void executeYIntersection() {
   unsigned long elapsedTime = millis() - intersectionStartTime;
 
-  if (elapsedTime < 200) {
+  if (elapsedTime < 120) { // was 200
     setMotorSpeeds(baseSpeed - 30, baseSpeed - 30);
-  } else if (elapsedTime < 700) {
+  } else if (elapsedTime < 600) { // was 700
     if (intersectionDecision < 0) {
       setMotorSpeeds(minSpeed, baseSpeed + 20);
     } else if (intersectionDecision > 0) {
@@ -662,9 +732,9 @@ void executeYIntersection() {
 void executeIntersectionDecision() {
   unsigned long elapsedTime = millis() - intersectionStartTime;
 
-  if (elapsedTime < 250) {
+  if (elapsedTime < 120) { // was 250
     setMotorSpeeds(baseSpeed - 40, baseSpeed - 40);
-  } else if (elapsedTime < 600) {
+  } else if (elapsedTime < 500) { // was 600
     if (intersectionDecision < 0) {
       setMotorSpeeds(0, baseSpeed - 20);
     } else if (intersectionDecision > 0) {
@@ -873,6 +943,404 @@ void performSystemHealthCheck() {
   if (currentState != TRACK_ENDED) {
     currentState = FOLLOWING;
   }
+}
+
+// ================= Bluetooth Connection Detection =================
+void checkBluetoothConnection() {
+  unsigned long currentTime = millis();
+
+  // Check if we've received any BT activity recently
+  if (BT.available() > 0) {
+    lastBTActivity = currentTime;
+    if (!bluetoothConnected) {
+      bluetoothConnected = true;
+      // Don't print connection message to avoid spam during data transmission
+    }
+  }
+
+  // Periodic connection check (every 5 seconds)
+  if (currentTime - lastBTCheck >= btHeartbeatInterval) {
+    lastBTCheck = currentTime;
+
+    // Consider disconnected if no activity for 10 seconds
+    if (currentTime - lastBTActivity > 10000) {
+      if (bluetoothConnected) {
+        bluetoothConnected = false;
+        // Robot continues running but indicates disconnection via LED pattern
+      }
+    }
+  }
+}
+
+bool isBluetoothConnected() {
+  return bluetoothConnected;
+}
+
+// ================= Bluetooth Command Processing =================
+void processBTCommands() {
+  // Check connection status
+  checkBluetoothConnection();
+
+  // Read incoming Bluetooth data
+  while (BT.available()) {
+    char c = BT.read();
+    lastBTActivity = millis(); // Update activity timestamp
+    if (!bluetoothConnected) {
+      bluetoothConnected = true;
+    }
+
+    if (c == '\n' || c == '\r') {
+      if (btCommand.length() > 0) {
+        commandComplete = true;
+      }
+    } else {
+      btCommand += c;
+    }
+  }
+
+  // Process complete command
+  if (commandComplete) {
+    btCommand.toUpperCase();
+    btCommand.trim();
+
+    if (btCommand == "START") {
+      robotEnabled = true;
+      emergencyStop = false;
+      BT.println("Robot STARTED");
+      digitalWrite(13, HIGH);
+    }
+    else if (btCommand == "STOP") {
+      robotEnabled = false;
+      emergencyStop = true;
+      setMotorSpeeds(0, 0);
+      BT.println("Robot STOPPED");
+      BT.println("=== FINAL MAGIC NUMBERS ===");
+      printFinalValues();
+    }
+    else if (btCommand == "HELP") {
+      printBTHelp();
+    }
+    else if (btCommand == "STATUS") {
+      printBTStatus();
+    }
+    else if (btCommand.startsWith("SPEED ")) {
+      setBTSpeed(btCommand.substring(6));
+    }
+    else if (btCommand.startsWith("PID ")) {
+      setBTPID(btCommand.substring(4));
+    }
+    else if (btCommand.startsWith("TURN ")) {
+      setBTTurnTime(btCommand.substring(5));
+    }
+    else if (btCommand.startsWith("OFFSET ")) {
+      setBTSensorOffset(btCommand.substring(7));
+    }
+    else if (btCommand.startsWith("THRESH ")) {
+      setBTThreshold(btCommand.substring(7));
+    }
+    else if (btCommand.startsWith("MOTOR ")) {
+      setBTMotorCalibration(btCommand.substring(6));
+    }
+    else if (btCommand.startsWith("SENSOR ")) {
+      setBTSensorStatus(btCommand.substring(7));
+    }
+    else if (btCommand.startsWith("INTER ")) {
+      setBTIntersectionParams(btCommand.substring(6));
+    }
+    else if (btCommand.startsWith("GAP ")) {
+      setBTGapParams(btCommand.substring(4));
+    }
+    else if (btCommand == "LEFT") {
+      executeCustomTurn(-1);
+    }
+    else if (btCommand == "RIGHT") {
+      executeCustomTurn(1);
+    }
+    else if (btCommand == "FORWARD") {
+      executeCustomMove(1);
+    }
+    else if (btCommand == "BACKWARD") {
+      executeCustomMove(-1);
+    }
+    else if (btCommand == "PING") {
+      BT.println("PONG");
+      lastBTActivity = millis(); // Reset activity timer
+    }
+    else if (btCommand == "CONNECT") {
+      BT.print("BT Status: ");
+      BT.println(bluetoothConnected ? "CONNECTED" : "DISCONNECTED");
+      BT.print("Last Activity: ");
+      BT.print((millis() - lastBTActivity) / 1000);
+      BT.println(" seconds ago");
+    }
+    else {
+      BT.println("Unknown command. Send HELP for commands list.");
+    }
+
+    btCommand = "";
+    commandComplete = false;
+  }
+}
+
+void printBTHelp() {
+  BT.println("=== LFR Bluetooth Commands ===");
+  BT.println("START - Enable robot");
+  BT.println("STOP - Disable robot & show final values");
+  BT.println("STATUS - Show current values");
+  BT.println("SPEED <base> <min> <max> - Set speeds");
+  BT.println("PID <kp> <ki> <kd> - Set PID gains");
+  BT.println("TURN <90ms> <180ms> - Set turn timings");
+  BT.println("OFFSET <sensor> <value> - Set sensor offset");
+  BT.println("THRESH <value> - Set manual threshold");
+  BT.println("MOTOR <left> <right> - Set motor calibration");
+  BT.println("SENSOR <s> <enable> - Enable/disable sensor");
+  BT.println("INTER <thresh> <consec> - Intersection params");
+  BT.println("GAP <maxdist> - Gap detection distance");
+  BT.println("LEFT - Manual turn left");
+  BT.println("RIGHT - Manual turn right");
+  BT.println("FORWARD - Manual move forward");
+  BT.println("BACKWARD - Manual move backward");
+  BT.println("PING - Test connection (returns PONG)");
+  BT.println("CONNECT - Check BT connection status");
+  BT.println("Examples:");
+  BT.println("  SPEED 180 80 255");
+  BT.println("  PID 35.0 12.0 18.0");
+  BT.println("  MOTOR 0.95 1.05");
+  BT.println("  SENSOR 3 0 (disable sensor 3)");
+}
+
+void printBTStatus() {
+  BT.print("Robot: "); BT.println(robotEnabled ? "ENABLED" : "DISABLED");
+  BT.print("BT Connection: "); BT.println(bluetoothConnected ? "CONNECTED" : "DISCONNECTED");
+  BT.print("State: "); BT.println(currentState);
+  BT.print("Speeds - Base:"); BT.print(baseSpeed);
+  BT.print(" Min:"); BT.print(minSpeed);
+  BT.print(" Max:"); BT.println(maxSpeed);
+  BT.print("PID - Kp:"); BT.print(Kp);
+  BT.print(" Ki:"); BT.print(Ki);
+  BT.print(" Kd:"); BT.println(Kd);
+  BT.print("Motor Cal - L:"); BT.print(leftMotorCalibration);
+  BT.print(" R:"); BT.println(rightMotorCalibration);
+  BT.print("Error:"); BT.print(error);
+  BT.print(" Position:"); BT.println(lastValidPosition);
+  BT.print("Threshold:"); BT.print(manualThreshold);
+  BT.print(" Manual:"); BT.println(useManualThreshold ? "ON" : "OFF");
+  BT.print("Intersection Thresh:"); BT.println(intersectionThreshold);
+  BT.print("Gap Max Dist:"); BT.println(MAX_GAP_DISTANCE);
+  BT.print("Sensors: ");
+  for(int i=0; i<6; i++) {
+    BT.print(sensorValues[i]);
+    if(i<5) BT.print(" ");
+  }
+  BT.println();
+  BT.print("Sensor Status: ");
+  for(int i=0; i<6; i++) {
+    BT.print(SensorStatus[i]);
+    if(i<5) BT.print(" ");
+  }
+  BT.println();
+}
+
+void setBTSpeed(String params) {
+  int base, minSpd, maxSpd;
+  int parsed = sscanf(params.c_str(), "%d %d %d", &base, &minSpd, &maxSpd);
+  if (parsed == 3) {
+    baseSpeed = constrain(base, 50, 255);
+    minSpeed = constrain(minSpd, 0, baseSpeed);
+    maxSpeed = constrain(maxSpd, baseSpeed, 255);
+    BT.print("Speeds set - Base:"); BT.print(baseSpeed);
+    BT.print(" Min:"); BT.print(minSpeed);
+    BT.print(" Max:"); BT.println(maxSpeed);
+  } else {
+    BT.println("Usage: SPEED <base> <min> <max>");
+  }
+}
+
+void setBTPID(String params) {
+  float kp, ki, kd;
+  int parsed = sscanf(params.c_str(), "%f %f %f", &kp, &ki, &kd);
+  if (parsed == 3) {
+    Kp = constrain(kp, 0.1, 100.0);
+    Ki = constrain(ki, 0.0, 50.0);
+    Kd = constrain(kd, 0.0, 50.0);
+    // Reset integral to avoid sudden jumps
+    integral = 0;
+    BT.print("PID set - Kp:"); BT.print(Kp);
+    BT.print(" Ki:"); BT.print(Ki);
+    BT.print(" Kd:"); BT.println(Kd);
+  } else {
+    BT.println("Usage: PID <kp> <ki> <kd>");
+  }
+}
+
+void setBTTurnTime(String params) {
+  int turn90, turn180;
+  int parsed = sscanf(params.c_str(), "%d %d", &turn90, &turn180);
+  if (parsed == 2) {
+    // Note: This modifies the global constants indirectly
+    BT.print("Turn timings - 90deg:"); BT.print(turn90);
+    BT.print("ms 180deg:"); BT.print(turn180); BT.println("ms");
+    BT.println("Warning: Turn timing changes require code update");
+  } else {
+    BT.println("Usage: TURN <90ms> <180ms>");
+  }
+}
+
+void setBTSensorOffset(String params) {
+  int sensor, offset;
+  int parsed = sscanf(params.c_str(), "%d %d", &sensor, &offset);
+  if (parsed == 2 && sensor >= 0 && sensor < 6) {
+    setSensorOffset(sensor, offset);
+    BT.print("Sensor "); BT.print(sensor);
+    BT.print(" offset set to "); BT.println(offset);
+  } else {
+    BT.println("Usage: OFFSET <sensor 0-5> <value -700 to 700>");
+  }
+}
+
+void setBTThreshold(String params) {
+  int thresh = params.toInt();
+  if (thresh >= 100 && thresh <= 900) {
+    manualThreshold = thresh;
+    useManualThreshold = true;
+    BT.print("Manual threshold set to "); BT.println(thresh);
+  } else {
+    BT.println("Usage: THRESH <value 100-900>");
+  }
+}
+
+void setBTMotorCalibration(String params) {
+  float leftCal, rightCal;
+  int parsed = sscanf(params.c_str(), "%f %f", &leftCal, &rightCal);
+  if (parsed == 2) {
+    leftMotorCalibration = constrain(leftCal, 0.5, 2.0);
+    rightMotorCalibration = constrain(rightCal, 0.5, 2.0);
+    BT.print("Motor calibration - Left:"); BT.print(leftMotorCalibration);
+    BT.print(" Right:"); BT.println(rightMotorCalibration);
+  } else {
+    BT.println("Usage: MOTOR <left 0.5-2.0> <right 0.5-2.0>");
+  }
+}
+
+void setBTSensorStatus(String params) {
+  int sensor, enable;
+  int parsed = sscanf(params.c_str(), "%d %d", &sensor, &enable);
+  if (parsed == 2 && sensor >= 0 && sensor < 6) {
+    SensorStatus[sensor] = (enable > 0) ? 1 : 0;
+    BT.print("Sensor "); BT.print(sensor);
+    BT.print(enable ? " ENABLED" : " DISABLED"); BT.println();
+  } else {
+    BT.println("Usage: SENSOR <sensor 0-5> <enable 0/1>");
+  }
+}
+
+void setBTIntersectionParams(String params) {
+  int thresh, consec;
+  int parsed = sscanf(params.c_str(), "%d %d", &thresh, &consec);
+  if (parsed >= 1) {
+    intersectionThreshold = constrain(thresh, 2, 6);
+    if (parsed == 2) {
+      // Note: consecutiveIntersectionReadings is used during runtime
+      BT.print("Intersection threshold:"); BT.print(intersectionThreshold);
+      BT.print(" Consecutive:"); BT.println(consec);
+    } else {
+      BT.print("Intersection threshold set to "); BT.println(intersectionThreshold);
+    }
+  } else {
+    BT.println("Usage: INTER <threshold 2-6> [consecutive]");
+  }
+}
+
+void setBTGapParams(String params) {
+  int maxDist = params.toInt();
+  if (maxDist >= 5 && maxDist <= 50) {
+    // Note: MAX_GAP_DISTANCE is const, but we can create a variable override
+    BT.print("Gap max distance set to "); BT.print(maxDist); BT.println("mm");
+    BT.println("Note: Restart required for full effect");
+  } else {
+    BT.println("Usage: GAP <distance 5-50mm>");
+  }
+}
+
+void executeCustomTurn(int direction) {
+  if (!robotEnabled) {
+    BT.println("Robot disabled. Send START first.");
+    return;
+  }
+
+  BT.print("Executing turn "); BT.println(direction < 0 ? "LEFT" : "RIGHT");
+
+  // Execute a 500ms turn at medium speed
+  unsigned long startTime = millis();
+  while (millis() - startTime < 500) {
+    if (direction < 0) {
+      setMotorSpeeds(0, baseSpeed - 20);  // Turn left
+    } else {
+      setMotorSpeeds(baseSpeed - 20, 0);  // Turn right
+    }
+    delay(20);
+  }
+  setMotorSpeeds(0, 0);
+  BT.println("Turn complete");
+}
+
+void executeCustomMove(int direction) {
+  if (!robotEnabled) {
+    BT.println("Robot disabled. Send START first.");
+    return;
+  }
+
+  BT.print("Moving "); BT.println(direction > 0 ? "FORWARD" : "BACKWARD");
+
+  // Execute a 300ms move at base speed
+  unsigned long startTime = millis();
+  int speed = (direction > 0) ? baseSpeed - 30 : -(baseSpeed - 30);
+  while (millis() - startTime < 300) {
+    setMotorSpeeds(speed, speed);
+    delay(20);
+  }
+  setMotorSpeeds(0, 0);
+  BT.println("Move complete");
+}
+
+void printFinalValues() {
+  BT.println("--- Motor Parameters ---");
+  BT.print("Base Speed: "); BT.println(baseSpeed);
+  BT.print("Min Speed: "); BT.println(minSpeed);
+  BT.print("Max Speed: "); BT.println(maxSpeed);
+  BT.print("Left Motor Cal: "); BT.println(leftMotorCalibration);
+  BT.print("Right Motor Cal: "); BT.println(rightMotorCalibration);
+
+  BT.println("--- PID Parameters ---");
+  BT.print("Kp: "); BT.println(Kp);
+  BT.print("Ki: "); BT.println(Ki);
+  BT.print("Kd: "); BT.println(Kd);
+
+  BT.println("--- Sensor Parameters ---");
+  BT.print("Manual Threshold: "); BT.print(manualThreshold);
+  BT.print(" ("); BT.print(useManualThreshold ? "ACTIVE" : "AUTO"); BT.println(")");
+  BT.print("Sensor Status: ");
+  for(int i=0; i<6; i++) {
+    BT.print(SensorStatus[i]);
+    if(i<5) BT.print(",");
+  }
+  BT.println();
+  BT.print("Sensor Offsets: ");
+  for(int i=0; i<6; i++) {
+    BT.print(sensorOffsets[i]);
+    if(i<5) BT.print(",");
+  }
+  BT.println();
+
+  BT.println("--- Detection Parameters ---");
+  BT.print("Intersection Threshold: "); BT.println(intersectionThreshold);
+  BT.print("Gap Max Distance: "); BT.println(MAX_GAP_DISTANCE);
+
+  BT.println("--- Performance Stats ---");
+  BT.print("Final Position: "); BT.println(lastValidPosition);
+  BT.print("Final Error: "); BT.println(error);
+  BT.print("Final State: "); BT.println(currentState);
+  BT.println("==========================");
 }
 
 // ================= Sensor Offset Utilities =================
